@@ -227,20 +227,20 @@ transcribe() {
 # Find recording process, if so then kill
 if pgrep -f "$PROCESS_PATTERN" > /dev/null; then
   pkill -f "$PROCESS_PATTERN"; sleep 0.2 # Buffer for flush
-  delete_n_chars 14 # "(recording...)"
+  delete_n_chars 14 # "[RECORDING---]"
 
   # Check if recording is silent
   if is_silent "$RECORDING"; then
-    paste "(no sound detected)"
+    paste "[MUTE]"
     sleep 0.6
-    delete_n_chars 19 # "(no sound detected)"
+    delete_n_chars 6 # "[MUTE]"
     rm -f "$RECORDING"
     exit 0
   fi
 
-  paste "(transcribing...)"
+  paste "[CONVERTING---]"
   TRANSCRIPTION=$(transcribe "$RECORDING")
-  delete_n_chars 17 # "(transcribing...)"
+  delete_n_chars 15 # "[CONVERTING---]"
 
   paste "$TRANSCRIPTION"
 
@@ -248,6 +248,6 @@ if pgrep -f "$PROCESS_PATTERN" > /dev/null; then
 else
   # No recording running, so start
   sleep 0.2
-  paste "(recording...)"
+  paste "[RECORDING---]"
   pw-record --channels=1 --rate=16000 "$RECORDING"
 fi
