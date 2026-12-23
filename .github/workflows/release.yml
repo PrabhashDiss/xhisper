@@ -1,0 +1,20 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: make install PREFIX="$PWD/dist"
+      - run: tar -czf xhisper-linux-x86_64.tar.gz -C dist bin
+      - run: gh release create "v0.0.$GITHUB_RUN_NUMBER" xhisper-linux-x86_64.tar.gz --target "$GITHUB_SHA" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
