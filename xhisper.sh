@@ -2,7 +2,6 @@
 
 # xhisper v1.0
 # Dictate anywhere in Linux. Transcription at your cursor.
-# - Transcription via Groq Whisper
 
 # Configuration (see default_xhisperrc or ~/.config/xhisper/xhisperrc):
 # - long-recording-threshold : threshold for using large vs turbo model (seconds)
@@ -17,8 +16,6 @@
 # - wl-clipboard (Wayland) or xclip (X11) for clipboard
 # - jq, curl, ffmpeg (processing)
 # - make to build, sudo make install to install
-
-[ -f "$HOME/.env" ] && source "$HOME/.env"
 
 # Parse command-line arguments
 LOCAL_MODE=0
@@ -66,6 +63,7 @@ LOGFILE="/tmp/xhisper.log"
 PROCESS_PATTERN="pw-record.*$RECORDING"
 
 # Default configuration
+local_ssh=""
 long_recording_threshold=1000
 transcription_prompt=""
 silence_threshold=-50
@@ -86,6 +84,7 @@ if [ -f "$CONFIG_FILE" ]; then
     value=$(echo "$value" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/^"//;s/"$//')
 
     case "$key" in
+      local-ssh) local_ssh="$value" ;;
       long-recording-threshold) long_recording_threshold="$value" ;;
       transcription-prompt) transcription_prompt="$value" ;;
       silence-threshold) silence_threshold="$value" ;;
@@ -201,26 +200,58 @@ logging_end_and_write_to_logfile() {
   echo "Time: ${time}s" >> "$LOGFILE"
 }
 
-transcribe() {
-  local recording="$1"
-  local logging_start=$(date +%s%N)
+transcribe_local() {
+  local recording="$1" duration="$2"
+  # Allow for a cold start plus processing time proportional to the recording.
+  local limit=$((60 + ${duration%.*} / 5))
 
-  # Use large model for longer recordings, turbo for short ones
-  local is_long_recording=$(echo "$(get_duration "$recording") > $long_recording_threshold" | bc -l)
-  local model=$([[ $is_long_recording -eq 1 ]] && echo "whisper-large-v3" || echo "whisper-large-v3-turbo")
+  ffmpeg -nostdin -v fatal -xerror -i "$recording" -ac 1 -ar 16000 -f s16le - \
+    | timeout -k 2 "$((limit + 5))" ssh -T -o BatchMode=yes -o ConnectTimeout=4 \
+        -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -- "$local_ssh" \
+        "curl -qfsS --max-time $limit --data-binary @- http://127.0.0.1:8170/" \
+    | jq -ers '
+        select(length == 1) | .[0] | select(.error == null) | .words
+        | select(type == "array" and all(.[]; type == "array" and (.[2] | type == "string")))
+        | map(.[2]) | join(" ") | select(test("\\S"))'
+}
 
-  local transcription=$(curl -s -X POST "https://api.groq.com/openai/v1/audio/transcriptions" \
-    -H "Authorization: Bearer $GROQ_API_KEY" \
-    -H "Content-Type: multipart/form-data" \
+transcribe_groq() {
+  local recording="$1" duration="$2" model="whisper-large-v3-turbo"
+  [ -f "$HOME/.env" ] && source "$HOME/.env" >/dev/null
+  [ -n "$GROQ_API_KEY" ] || return 1
+
+  if [ "$(echo "$duration > $long_recording_threshold" | bc -l)" -eq 1 ]; then
+    model="whisper-large-v3"
+  fi
+
+  curl -qfsS --connect-timeout 5 --max-time 180 "https://api.groq.com/openai/v1/audio/transcriptions" \
+    -H @- <<< "Authorization: Bearer $GROQ_API_KEY" \
     -F "file=@$recording" \
     -F "model=$model" \
-    -F "prompt=$transcription_prompt" \
-    | jq -r '.text' | sed 's/^ //') # Transcription always returns a leading space, so remove it via sed
-
-  logging_end_and_write_to_logfile "Transcription" "$transcription" "$logging_start"
-
-  echo "$transcription"
+    --form-string "prompt=$transcription_prompt" \
+    | jq -ers '
+        select(length == 1) | .[0] | select(.error == null) | .text
+        | select(type == "string" and test("\\S")) | sub("^ "; "")'
 }
+
+transcribe() (
+  set -o pipefail
+  local recording="$1" logging_start duration transcription provider
+  logging_start=$(date +%s%N)
+  duration=$(get_duration "$recording")
+
+  if [ -n "$local_ssh" ] && transcription=$(transcribe_local "$recording" "$duration"); then
+    provider="local"
+  elif transcription=$(transcribe_groq "$recording" "$duration"); then
+    provider="Groq"
+  else
+    logging_end_and_write_to_logfile "Transcription failed" "" "$logging_start"
+    return 1
+  fi
+
+  logging_end_and_write_to_logfile "Transcription ($provider)" "$transcription" "$logging_start"
+  printf '%s\n' "$transcription"
+)
 
 # Main
 
@@ -229,22 +260,25 @@ if pgrep -f "$PROCESS_PATTERN" > /dev/null; then
   pkill -f "$PROCESS_PATTERN"; sleep 0.2 # Buffer for flush
   delete_n_chars 14 # "[RECORDING---]"
 
+  # Keep retries on this recording even if another dictation starts.
+  finished=$(mktemp /tmp/xhisper.XXXXXXXX.wav) || exit 1
+  trap 'rm -f "$finished"' EXIT
+  mv "$RECORDING" "$finished" || exit 1
+
   # Check if recording is silent
-  if is_silent "$RECORDING"; then
+  if is_silent "$finished"; then
     paste "[MUTE]"
     sleep 0.6
     delete_n_chars 6 # "[MUTE]"
-    rm -f "$RECORDING"
     exit 0
   fi
 
   paste "[CONVERTING---]"
-  TRANSCRIPTION=$(transcribe "$RECORDING")
+  TRANSCRIPTION=$(transcribe "$finished")
   delete_n_chars 15 # "[CONVERTING---]"
 
+  [ -n "$TRANSCRIPTION" ] || exit 1
   paste "$TRANSCRIPTION"
-
-  rm -f "$RECORDING"
 else
   # No recording running, so start
   sleep 0.2
